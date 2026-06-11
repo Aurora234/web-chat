@@ -105,14 +105,78 @@
 
       <!-- 输入框 -->
       <div class="input-bar">
-        <el-input
-          v-model="inputText"
-          type="textarea"
-          :rows="3"
-          placeholder="输入消息，Enter 发送，Shift+Enter 换行"
-          :disabled="store.loading"
-          @keydown.enter="handleKeydown"
+        <!-- 附件预览 上传文件后显示 -->
+        <div v-if="store.attachedFiles.length > 0" class="attach-bar">
+          <div
+            v-for="(f, i) in store.attachedFiles"
+            :key="i"
+            class="attach-item"
+            :class="f.status"
+          >
+            <span class="attach-icon">📄</span>
+            <span class="attach-name">{{ f.name }}</span>
+            <span class="attach-size">{{ formatSize(f.size) }}</span>
+
+            <!-- 进度条 -->
+            <template v-if="f.status === 'uploading'">
+              <span class="attach-progress-bar">
+                <span class="attach-progress-fill" :style="{ width: f.progress + '%' }"></span>
+              </span>
+              <span class="attach-pct">{{ f.progress }}%</span>
+            </template>
+
+            <!-- 完成 -->
+            <span v-else-if="f.status === 'done'" class="attach-done">✓</span>
+
+            <!-- 失败：重试 -->
+            <span
+              v-else
+              class="attach-retry"
+              title="上传失败，点击重试"
+              @click="retryFile(i)"
+            >↻</span>
+
+            <!-- 移除 -->
+            <el-button
+              class="attach-remove"
+              size="small"
+              text
+              circle
+              @click="store.removeFile(i)"
+            >×</el-button>
+          </div>
+        </div>
+
+        <!-- 输入行 -->
+        <div class="input-row"> 
+          <el-button
+            class="attach-btn"
+            circle
+            :disabled="store.loading"
+            title="上传文件（txt / pdf）"
+            @click="triggerFileInput"
+          >📎</el-button>
+          <el-input
+            v-model="inputText"
+            class="input-textarea"
+            type="textarea"
+            :rows="3"
+            placeholder="输入消息，Enter 发送，Shift+Enter 换行"
+            :disabled="store.loading"
+            @keydown.enter="handleKeydown"
+          />
+        </div>
+
+        <!-- 隐藏的文件选择器 -->
+        <input
+          ref="fileInputRef"
+          type="file"
+          accept=".txt,.pdf"
+          hidden
+          @change="onFileChange"
         />
+
+        <!-- 清空当前会话消息（仅本地清空页面，不影响后端历史） -->
         <div class="btn-group">
           <el-button @click="store.clearCurrentChat()" :disabled="store.loading">
             清空
@@ -120,7 +184,7 @@
           <el-button
             type="primary"
             @click="sendMsg"
-            :disabled="store.loading || !inputText.trim()"
+            :disabled="store.loading || (!inputText.trim() && !hasDoneFiles)"
           >
             发送
           </el-button>
@@ -131,14 +195,70 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, watch, nextTick } from 'vue'
-import { ElMessageBox } from 'element-plus'
+import { ref, onMounted, watch, nextTick, computed } from 'vue'
+import { ElMessageBox, ElMessage } from 'element-plus'
 import { useChatStore } from '@/store/chatStore'
 import { renderMarkdown } from '@/utils/markdown'
+
+const MAX_FILE_SIZE = 10 * 1024 * 1024 // 10MB
 
 const store = useChatStore()
 const inputText = ref('')
 const msgRef = ref<HTMLDivElement | null>(null)
+const fileInputRef = ref<HTMLInputElement | null>(null)
+
+// ================================================================
+// 文件上传
+// ================================================================
+const hasDoneFiles = computed(() => store.attachedFiles.some(f => f.status === 'done'))
+
+const formatSize = (bytes: number): string => {
+  if (bytes < 1024) return bytes + 'B'
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + 'KB'
+  return (bytes / (1024 * 1024)).toFixed(1) + 'MB'
+}
+
+const triggerFileInput = () => {
+  fileInputRef.value?.click()
+}
+
+const onFileChange = (e: Event) => {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+
+  // 重置 input，允许重复选择同一文件
+  input.value = ''
+
+  // 格式校验
+  const ext = file.name.split('.').pop()?.toLowerCase()
+  if (ext !== 'txt' && ext !== 'pdf') {
+    ElMessage.error('仅支持 txt 和 pdf 文件')
+    return
+  }
+
+  // 大小校验
+  if (file.size > MAX_FILE_SIZE) {
+    ElMessage.error(`文件大小不能超过 ${formatSize(MAX_FILE_SIZE)}`)
+    return
+  }
+
+  // 数量限制
+  if (store.attachedFiles.length >= 5) {
+    ElMessage.error('最多上传 5 个文件')
+    return
+  }
+
+  store.uploadFile(file)
+}
+
+const retryFile = (index: number) => {
+  const f = store.attachedFiles[index]
+  if (f?._file) {
+    store.removeFile(index)
+    store.uploadFile(f._file)
+  }
+}
 
 // ================================================================
 // 行内重命名
@@ -222,361 +342,4 @@ onMounted(async () => {
 watch(() => store.messageList.length, scrollToBottom)
 </script>
 
-<style scoped lang="scss">
-/* ================================================================= */
-/* 布局 */
-/* ================================================================= */
-.chat-container {
-  display: flex;
-  height: 100vh;
-  background: #f5f7fa;
-  margin: 0;
-  padding: 0;
-}
-
-/* ================================================================= */
-/* 侧边栏 */
-/* ================================================================= */
-.sidebar {
-  width: 280px;
-  background: #fff;
-  padding: 16px;
-  border-right: 1px solid #e4e7ed;
-  display: flex;
-  flex-direction: column;
-}
-
-.session-list {
-  margin-top: 16px;
-  flex: 1;
-  overflow-y: auto;
-}
-
-.session-item {
-  padding: 10px 12px;
-  border-radius: 8px;
-  cursor: pointer;
-  margin-bottom: 4px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  transition: background 0.2s;
-
-  &:hover {
-    background: #f0f2f5;
-
-    .session-action {
-      opacity: 1;
-      visibility: visible;
-    }
-  }
-
-  &.active {
-    background: #0052d9;
-    color: #fff;
-
-    .session-action {
-      color: #fff;
-      &:hover {
-        background: rgba(255, 255, 255, 0.2);
-      }
-    }
-
-    .session-count {
-      background: rgba(255, 255, 255, 0.25);
-    }
-
-    .session-input {
-      color: #fff;
-      background: rgba(255, 255, 255, 0.15);
-
-      &:focus {
-        background: rgba(255, 255, 255, 0.25);
-      }
-    }
-  }
-}
-
-.session-title {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 14px;
-}
-
-.session-input {
-  flex: 1;
-  font-size: 14px;
-  padding: 2px 6px;
-  border: none;
-  border-radius: 4px;
-  background: #f0f2f5;
-  color: #303133;
-  outline: none;
-  min-width: 0;
-
-  &:focus {
-    background: #e4e7ed;
-  }
-}
-
-.session-count {
-  font-size: 12px;
-  background: #e4e7ed;
-  color: #909399;
-  padding: 2px 8px;
-  border-radius: 10px;
-  flex-shrink: 0;
-}
-
-.session-action {
-  opacity: 0;
-  visibility: hidden;
-  transition: opacity 0.15s;
-  font-size: 16px;
-  flex-shrink: 0;
-}
-
-.empty-sessions {
-  text-align: center;
-  color: #909399;
-  font-size: 14px;
-  margin-top: 40px;
-}
-
-/* ================================================================= */
-/* 聊天区域 */
-/* ================================================================= */
-.chat-box {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.chat-header {
-  padding: 16px 24px;
-  background: #fff;
-  border-bottom: 1px solid #e4e7ed;
-}
-
-.current-title {
-  font-size: 16px;
-  font-weight: 600;
-  color: #303133;
-}
-
-.message-wrap {
-  flex: 1;
-  padding: 24px;
-  overflow-y: auto;
-}
-
-.empty-chat {
-  text-align: center;
-  color: #909399;
-  font-size: 16px;
-  margin-top: 120px;
-}
-
-/* ================================================================= */
-/* 消息气泡 */
-/* ================================================================= */
-.message-item {
-  display: flex;
-  margin-bottom: 20px;
-
-  .avatar {
-    width: 40px;
-    height: 40px;
-    background: #eee;
-    border-radius: 50%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    margin-right: 12px;
-    flex-shrink: 0;
-    font-size: 13px;
-    color: #606266;
-    user-select: none;
-  }
-
-  .content {
-    max-width: 70%;
-    background: #fff;
-    padding: 12px 16px;
-    border-radius: 12px;
-    line-height: 1.6;
-    white-space: pre-wrap;
-    word-break: break-word;
-    font-size: 14px;
-  }
-
-  &.user {
-    flex-direction: row-reverse;
-
-    .content {
-      background: #0052d9;
-      color: #fff;
-      margin-left: auto;
-    }
-
-    .avatar {
-      margin-left: 12px;
-      margin-right: 0;
-      background: #0052d9;
-      color: #fff;
-    }
-  }
-
-  &.assistant {
-    .avatar {
-      background: #e6f4ff;
-      color: #0052d9;
-    }
-  }
-}
-
-/* ================================================================= */
-/* Markdown 渲染 */
-/* ================================================================= */
-.markdown-body {
-  :deep(p) {
-    margin: 0 0 8px;
-    &:last-child { margin-bottom: 0; }
-  }
-  :deep(ul), :deep(ol) {
-    padding-left: 20px;
-    margin: 4px 0;
-  }
-  :deep(li) {
-    margin-bottom: 2px;
-  }
-  :deep(h1), :deep(h2), :deep(h3), :deep(h4), :deep(h5), :deep(h6) {
-    margin: 12px 0 6px;
-    font-weight: 600;
-    line-height: 1.4;
-  }
-  :deep(h1) { font-size: 1.4em; }
-  :deep(h2) { font-size: 1.25em; }
-  :deep(h3) { font-size: 1.1em; }
-
-  // 行内代码
-  :deep(code) {
-    background: rgba(0, 0, 0, 0.06);
-    padding: 2px 6px;
-    border-radius: 4px;
-    font-size: 0.9em;
-    font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
-  }
-
-  // 代码块
-  :deep(pre) {
-    background: #f6f8fa;
-    border-radius: 8px;
-    padding: 12px 16px;
-    overflow-x: auto;
-    margin: 8px 0;
-
-    code {
-      background: transparent;
-      padding: 0;
-      font-size: 0.85em;
-      line-height: 1.6;
-    }
-  }
-
-  // 表格
-  :deep(table) {
-    border-collapse: collapse;
-    margin: 8px 0;
-    width: 100%;
-  }
-  :deep(th), :deep(td) {
-    border: 1px solid #d0d7de;
-    padding: 6px 12px;
-    text-align: left;
-  }
-  :deep(th) {
-    background: #f6f8fa;
-    font-weight: 600;
-  }
-
-  // 引用块
-  :deep(blockquote) {
-    border-left: 3px solid #0052d9;
-    padding: 4px 12px;
-    margin: 8px 0;
-    color: #666;
-    background: rgba(0, 82, 217, 0.04);
-  }
-
-  // 分割线
-  :deep(hr) {
-    border: none;
-    border-top: 1px solid #e4e7ed;
-    margin: 12px 0;
-  }
-
-  // 链接
-  :deep(a) {
-    color: #0052d9;
-    text-decoration: underline;
-  }
-
-  // 粗体 / 斜体
-  :deep(strong) { font-weight: 600; }
-  :deep(em) { font-style: italic; }
-}
-
-/* ================================================================= */
-/* 加载动画 */
-/* ================================================================= */
-.loading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 0;
-  color: #909399;
-  font-size: 14px;
-
-  .dot-pulse {
-    width: 8px;
-    height: 8px;
-    background: #0052d9;
-    border-radius: 50%;
-    animation: pulse 0.8s infinite;
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 0.2; }
-    50% { opacity: 1; }
-  }
-}
-
-/* ================================================================= */
-/* 输入区域 */
-/* ================================================================= */
-.input-bar {
-  padding: 16px 24px;
-  background: #fff;
-  border-top: 1px solid #e4e7ed;
-}
-
-.btn-group {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-  margin-top: 10px;
-}
-</style>
-
-<!-- 全局：消除页面级滚动条 -->
-<style lang="scss">
-html, body {
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-}
-</style>
+<style scoped lang="scss" src="./Chat.scss"></style>

@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import type { Message, Session } from '@/types/chat'
+import type { Message, Session, AttachedFile } from '@/types/chat'
 import { generateId } from '@/utils'
 import {
   sendMessage,
@@ -8,6 +8,8 @@ import {
   createSession,
   deleteSession,
   renameSession,
+  uploadFile,
+  deleteFile,
 } from '@/api/chat'
 
 export const useChatStore = defineStore('chat', {
@@ -22,6 +24,8 @@ export const useChatStore = defineStore('chat', {
     messagesCache: {} as Record<string, Message[]>,
     /** 全局加载态 */
     loading: false as boolean,
+    /** 当前待发送的附件列表 */
+    attachedFiles: [] as AttachedFile[],
   }),
 
   getters: {
@@ -119,6 +123,48 @@ export const useChatStore = defineStore('chat', {
     },
 
     // ================================================================
+    // 文件上传
+    // ================================================================
+
+    /** 上传文件，跟踪进度 */
+    async uploadFile(file: File) {
+      const af: AttachedFile = {
+        id: '',
+        name: file.name,
+        size: file.size,
+        status: 'uploading',
+        progress: 0,
+        _file: file,
+      }
+      this.attachedFiles.push(af)
+
+      try {
+        const result = await uploadFile(file, (pct) => {
+          af.progress = pct
+        })
+        af.id = result.id
+        af.status = 'done'
+      } catch {
+        af.status = 'error'
+      }
+    },
+
+    /** 移除指定附件，有后端 ID 的同步通知后端取消缓存 */
+    removeFile(index: number) {
+      const file = this.attachedFiles[index]
+      if (file && file.id) {
+        // 已上传到后端的文件，通知后端删除
+        deleteFile(file.id).catch(() => { /* 静默失败，本地已移除 */ })
+      }
+      this.attachedFiles.splice(index, 1)
+    },
+
+    /** 清空附件列表（仅本地清理，不通知后端 — 适用于发送后文件已被消息引用的情况） */
+    clearFiles() {
+      this.attachedFiles = []
+    },
+
+    // ================================================================
     // 删除会话
     // ================================================================
     async removeSession(sessionId: string) {
@@ -154,7 +200,15 @@ export const useChatStore = defineStore('chat', {
     async sendUserMessage(content: string) {
       if (!content.trim()) return
 
-      // 1. 添加用户消息到界面
+      // 有文件正在上传中，不允许发送
+      if (this.attachedFiles.some(f => f.status === 'uploading')) return
+
+      // 1. 收集已上传完成的 fileIds
+      const fileIds = this.attachedFiles
+        .filter(f => f.status === 'done' && f.id)
+        .map(f => f.id)
+
+      // 2. 添加用户消息到界面
       const userMsg: Message = {
         id: generateId(),
         content,
@@ -162,13 +216,16 @@ export const useChatStore = defineStore('chat', {
         time: new Date().toLocaleTimeString(),
       }
       this.messageList.push(userMsg)
-      // 同步写入缓存
       this._cacheCurrentMessages()
 
-      // 2. 调用后端，携带 sessionId
+      // 3. 调用后端，携带 sessionId 和 fileIds
       this.loading = true
       try {
-        const res = await sendMessage(content, this.currentSessionId || undefined)
+        const res = await sendMessage(
+          content,
+          this.currentSessionId || undefined,
+          fileIds.length > 0 ? fileIds : undefined,
+        )
 
         // 如果后端返回了新的 sessionId（本地临时会话 → 后端真实 ID）
         if (res.sessionId && res.sessionId !== this.currentSessionId) {
@@ -219,6 +276,7 @@ export const useChatStore = defineStore('chat', {
         this._cacheCurrentMessages()
       } finally {
         this.loading = false
+        this.clearFiles()
       }
     },
 
